@@ -1,4 +1,4 @@
-"""Compiled single-GPU statevector circuits and adjoint differentiation."""
+"""Compiled GPU statevector circuits and adjoint differentiation."""
 
 from __future__ import annotations
 
@@ -12,11 +12,12 @@ from torch import nn
 from ..circuit import QubitCircuit
 from ..operation import Gate
 from .compiler import CompiledCircuitPlan, compile_circuit, compile_pauli_observables
+from .distributed import DistributedGPUState, distributed_schedule
 from .loader import load_gpu_executor, resolve_backend
 
 
 class QubitCircuitGPU(QubitCircuit):
-    """Compile a pure statevector circuit for one NVIDIA or Iluvatar GPU.
+    """Compile a pure statevector circuit for one NVIDIA or one or more Iluvatar GPUs.
 
     Gate construction follows :class:`QubitCircuit`. The native executor owns the
     returned state storage; call ``clone()`` to retain a state across executions.
@@ -24,11 +25,14 @@ class QubitCircuitGPU(QubitCircuit):
     Only expectation values support differentiation, using a first-order adjoint.
 
     Args:
-        nqubit: Number of qubits, from 1 to 30, subject to device memory.
+        nqubit: Number of qubits, with 1 to 30 local bits per GPU subject to device memory.
         init_state: Fixed initial state or ``'zeros'``. It cannot require gradients.
         name: Circuit name.
         shots: Default number of terminal measurement samples.
         device: Fixed CUDA-compatible execution device. Defaults to the current device.
+        devices: Ordered list of visible device IDs. Multi-GPU execution requires Iluvatar P2P.
+        network_type: Distributed interconnect topology, ``'switch'`` or ``'fullmesh'``.
+        diff_method: Optional legacy adjoint mode. Omit for automatic differentiation.
         dtype: Statevector precision. Only ``torch.complex64`` is supported.
         backend: ``'auto'``, ``'cuquantum'``, or ``'ixquantum'``; selected from the PyTorch build in auto mode.
     """
@@ -43,20 +47,50 @@ class QubitCircuitGPU(QubitCircuit):
         device: str | torch.device | None = None,
         dtype: torch.dtype = torch.complex64,
         backend: str = 'auto',
+        devices: list[int] | tuple[int, ...] | None = None,
+        network_type: str = 'switch',
+        diff_method: str | None = None,
     ) -> None:
-        if not isinstance(nqubit, int) or isinstance(nqubit, bool) or (not 1 <= nqubit <= 30):
-            raise ValueError('nqubit must be an integer in [1, 30]')
+        if devices is not None and device is not None:
+            raise ValueError('device and devices are mutually exclusive')
+        gpu_devices = tuple(devices) if devices is not None else ()
+        count = len(gpu_devices)
+        if devices is not None and (
+            not 1 <= count <= 32
+            or count & (count - 1)
+            or any(type(index) is not int or index < 0 for index in gpu_devices)
+            or len(set(gpu_devices)) != count
+        ):
+            raise ValueError('devices must contain 1..32 unique nonnegative CUDA IDs in a power-of-two count')
+        if network_type not in ('switch', 'fullmesh'):
+            raise ValueError('network_type must be switch or fullmesh')
+        if diff_method not in (None, 'none', 'adjoint'):
+            raise ValueError('diff_method must be none or adjoint')
+        nglobal = max(count, 1).bit_length() - 1
+        if not isinstance(nqubit, int) or isinstance(nqubit, bool) or not 1 <= nqubit - nglobal <= 30:
+            raise ValueError('nqubit must be an integer with between 1 and 30 local qubits')
         if dtype != torch.complex64:
             raise ValueError('QubitCircuitGPU supports torch.complex64 only')
-        selected = torch.device('cuda' if device is None else device)
+        selected = (
+            torch.device('cuda', gpu_devices[0])
+            if gpu_devices
+            else torch.device('cuda' if device is None else device)
+        )
         if selected.type != 'cuda':
             raise ValueError('QubitCircuitGPU requires a CUDA-compatible device')
         gpu_backend = resolve_backend(backend)
+        if count > 1 and gpu_backend != 'ixquantum':
+            raise ValueError('multi-GPU QubitCircuitGPU requires ixquantum')
         if not torch.cuda.is_available():
             raise RuntimeError(f'QubitCircuitGPU requires an available GPU for {gpu_backend}')
         index = torch.cuda.current_device() if selected.index is None else selected.index
-        if index >= torch.cuda.device_count():
-            raise ValueError(f'CUDA device {index} is not visible')
+        self.gpu_devices = gpu_devices or (index,)
+        if max(self.gpu_devices) >= torch.cuda.device_count():
+            raise ValueError(f'CUDA devices {self.gpu_devices} are not visible')
+        self._distributed = count > 1
+        self.network_type = network_type
+        self.diff_method = diff_method
+        self._distributed_reference = False
         super().__init__(nqubit=nqubit, init_state=init_state, name=name, shots=shots)
         self.gpu_device = torch.device('cuda', index)
         self.gpu_backend = gpu_backend
@@ -67,8 +101,11 @@ class QubitCircuitGPU(QubitCircuit):
 
     def set_init_state(self, init_state: Any) -> None:
         """Set a fixed initial state, allocating the zero state only on execution."""
-        self._compiled_zero_initial = isinstance(init_state, str) and init_state == 'zeros'
-        if self._compiled_zero_initial:
+        zero_initial = isinstance(init_state, str) and init_state == 'zeros'
+        if self._distributed and not zero_initial:
+            raise ValueError('distributed QubitCircuitGPU requires init_state="zeros"')
+        self._compiled_zero_initial = zero_initial
+        if zero_initial:
             self.init_state = _ZeroState(self.nqubit)
         else:
             super().set_init_state(init_state)
@@ -113,6 +150,16 @@ class QubitCircuitGPU(QubitCircuit):
         """Compile the circuit structure; parameter values remain dynamic."""
         plan = compile_circuit(self)
         self.invalidate()
+        if self._distributed:
+            self._compile_distributed(plan)
+        else:
+            self._compile_single(plan)
+        self._compiled_plan = plan
+        self._plan_dirty = False
+        self.state = None
+        return self
+
+    def _compile_single(self, plan: CompiledCircuitPlan) -> None:
         self._ensure_executor_resources()
         self._executor.compile(
             plan.opcodes.tolist(),
@@ -138,15 +185,34 @@ class QubitCircuitGPU(QubitCircuit):
             .to(device=self.gpu_device, dtype=torch.complex64)
             .contiguous(),
         )
-        self._compiled_plan = plan
-        self._plan_dirty = False
-        self.state = None
-        return self
+
+    def _compile_distributed(self, plan: CompiledCircuitPlan) -> None:
+        nlocal = self.nqubit - (len(self.gpu_devices).bit_length() - 1)
+        steps, restore = distributed_schedule(plan, nlocal, reference=self._distributed_reference)
+        self._ensure_executor_resources()
+        self._executor.compile(
+            plan.opcodes.tolist(),
+            steps,
+            restore,
+            list(plan.matrices),
+            [list(x) for x in plan.permutations],
+            [list(x) for x in plan.diagonals],
+            plan.angles.tolist(),
+            [list(x) for x in plan.paulis],
+            plan.parameter_indices.tolist(),
+            plan.parameter_scales.tolist(),
+            plan.gradient_kinds.tolist(),
+            plan.generator_coeffs.tolist(),
+            [list(x) for x in plan.observable_paulis],
+            [list(x) for x in plan.observable_bits],
+        )
 
     def invalidate(self) -> None:
         """Mark compiled Python gate structure or fixed data changed; the next call recompiles."""
         self._plan_dirty = True
         self.state = None
+        if self._distributed and getattr(self, '_executor', None) is not None:
+            self._executor.invalidate()
 
     def close(self) -> None:
         """Release native resources and invalidate the state, including on cleanup errors."""
@@ -164,6 +230,12 @@ class QubitCircuitGPU(QubitCircuit):
             result.update(dict(self._executor.memory_report()))
         return result
 
+    def execution_trace(self) -> dict[str, Any]:
+        """Report cumulative distributed execution counters since compilation."""
+        if not self._distributed or self._executor is None:
+            return {}
+        return dict(self._executor.stats())
+
     def observable(self, *args: Any, **kwargs: Any) -> None:
         super().observable(*args, **kwargs)
         self.invalidate()
@@ -174,6 +246,8 @@ class QubitCircuitGPU(QubitCircuit):
         Matrix expectations are non-differentiable and cannot be combined with
         Pauli ``observable()`` entries.
         """
+        if self._distributed:
+            raise ValueError('distributed QubitCircuitGPU supports Pauli observables')
         if self.observables:
             raise ValueError('observable_matrix() cannot be mixed with Pauli observable()')
         if self._matrix_observable is not None:
@@ -187,8 +261,8 @@ class QubitCircuitGPU(QubitCircuit):
         self._matrix_observable = None
         self.invalidate()
 
-    def forward(self, data: torch.Tensor | None = None, state: Any = None) -> torch.Tensor:
-        """Execute the circuit and return a borrowed ``(2**nqubit, 1)`` state tensor.
+    def forward(self, data: torch.Tensor | None = None, state: Any = None) -> torch.Tensor | DistributedGPUState:
+        """Execute the circuit and return a borrowed tensor or canonical distributed shards.
 
         Treat the returned tensor as read-only. Clone it to modify or retain it.
         Runtime data encoding and external forward states are unsupported. Use
@@ -199,8 +273,15 @@ class QubitCircuitGPU(QubitCircuit):
         self._ensure_compiled()
         values = self._parameter_tensor()
         self.state = None
-        self.state = self._executor.execute(values).reshape(-1, 1)
+        return self._execute_state(values)
+
+    def _execute_state(self, values: torch.Tensor) -> torch.Tensor | DistributedGPUState:
+        flat = self._executor.execute(values)
+        self.state = self._distributed_state() if self._distributed else flat.reshape(-1, 1)
         return self.state
+
+    def _distributed_state(self) -> DistributedGPUState:
+        return DistributedGPUState(self._executor, self.gpu_devices, self.nqubit)
 
     def measure(
         self,
@@ -244,14 +325,17 @@ class QubitCircuitGPU(QubitCircuit):
         if not self._compiled_plan.observable_paulis and self._compiled_plan.observable_matrix is None:
             raise ValueError('There is no compiled observable')
         values = self._resolve_parameters(parameters)
-        if torch.is_grad_enabled() and values.requires_grad:
+        if self.diff_method != 'none' and torch.is_grad_enabled() and values.requires_grad:
             if not self._compiled_plan.observable_paulis or self._compiled_plan.observable_matrix is not None:
                 raise ValueError('adjoint requires one or more terminal Pauli observables')
             self.state = None
-            return _GPUAdjointExpectation.apply(values, self)
+            result = _GPUAdjointExpectation.apply(values, self)
+            if self._distributed:
+                self.state = self._distributed_state()
+            return result
         if parameters is not None:
             self.state = None
-            self.state = self._executor.execute(values.detach()).reshape(-1, 1)
+            self._execute_state(values.detach())
         return self._executor.expectation()
 
     def expectation_from_state(self, state: torch.Tensor, observables: list[Any]) -> torch.Tensor:
@@ -260,6 +344,8 @@ class QubitCircuitGPU(QubitCircuit):
         This non-differentiable readout borrows the state for the duration of the
         call and materializes conjugated views. Gate compilation and execution are skipped.
         """
+        if self._distributed:
+            raise ValueError('expectation_from_state requires a single-GPU circuit')
         if not isinstance(state, torch.Tensor):
             raise TypeError('state must be a torch.Tensor')
         if state.device.type != 'cuda':
@@ -311,8 +397,14 @@ class QubitCircuitGPU(QubitCircuit):
     def _ensure_executor_resources(self) -> None:
         """Create the native executor on first use."""
         if self._executor is None:
-            module = load_gpu_executor(self.gpu_backend)
-            self._executor = module.GPUCircuitExecutor(self.nqubit, self.gpu_device.index or 0)
+            if self._distributed:
+                module = load_gpu_executor(self.gpu_backend, distributed=True)
+                self._executor = module.DistributedGPUCircuitExecutor(
+                    self.nqubit, self.gpu_devices, self.network_type, self._distributed_reference
+                )
+            else:
+                module = load_gpu_executor(self.gpu_backend)
+                self._executor = module.GPUCircuitExecutor(self.nqubit, self.gpu_device.index or 0)
 
     def _ensure_compiled(self) -> None:
         if self._plan_dirty or self._executor is None or self._plan_inputs_changed():
@@ -397,10 +489,12 @@ class _GPUAdjointExpectation(torch.autograd.Function):
             or circuit._plan_inputs_changed()
             or ctx.executor.plan_version() != ctx.plan_version
         ):
-            raise RuntimeError('single-GPU circuit changed or closed before backward')
+            raise RuntimeError('GPU circuit changed or closed before backward')
         (parameters,) = ctx.saved_tensors
         weights = grad_output.to(device=parameters.device, dtype=torch.float32).reshape(-1).contiguous()
         gradient = ctx.executor.adjoint_vjp_prepared(parameters.detach(), weights, ctx.generation)
+        if circuit._distributed:
+            circuit.state = None
         return (gradient, None)
 
 

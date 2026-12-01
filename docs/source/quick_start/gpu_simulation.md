@@ -124,3 +124,57 @@ Individual inverse gates are supported; whole-circuit `inverse()` and circuit ad
 
 Updating trainable parameter values does not require recompilation.
 After directly changing a fixed gate parameter or matrix, call `circuit.invalidate()` before the next execution.
+
+## Single-node multi-GPU simulation on Iluvatar
+
+Pass the ordered CUDA device IDs with `devices=`. The device count must be a
+power of two, with bidirectional peer access between the selected GPUs.
+`network_type` selects `'switch'` (the default) or `'fullmesh'`.
+The first selected GPU holds the packed parameters and the reduced results.
+
+```python
+import deepquantum as dq
+
+circuit = dq.QubitCircuitGPU(4, devices=[0, 1], backend='ixquantum')
+try:
+    circuit.h(0)
+    circuit.cnot(0, 3)
+    circuit.observable([0, 3], 'zz')
+    state = circuit()
+    print([shard.shape for shard in state.shards])
+    print(circuit.expectation())
+    print(circuit.measure(100))
+finally:
+    circuit.close()
+```
+
+The state starts at `'zeros'` and contains one contiguous `complex64` shard per
+GPU in canonical amplitude order. Use `state.clone()` to retain an independent
+snapshot. Distributed readout supports terminal sampling and exact Pauli
+expectations, including first-order adjoint differentiation. Complete backward
+before starting another execution. Set `diff_method='none'` for inference with
+trainable parameters, or use `torch.no_grad()`.
+
+### Compare with the vendored backend
+
+Run both builds on the existing CoreX 4.4.0 image after its runtime verifier
+passes. Set `IXQUANTUM_ROOT=/usr/local/corex-4.4.0` for the fork in that image.
+The benchmark changes the import path only for its own Python process.
+
+```bash
+python examples/benchmarks/benchmark_distributed_gpu.py run \
+  --variant legacy --source /opt/dqop/deepquantum_ix --output legacy-2.json
+python examples/benchmarks/benchmark_distributed_gpu.py run \
+  --variant reference --source . --output reference-2.json
+python examples/benchmarks/benchmark_distributed_gpu.py run \
+  --variant candidate --source . --output candidate-2.json
+python examples/benchmarks/benchmark_distributed_gpu.py compare \
+  --legacy legacy-2.json --candidate candidate-2.json
+```
+
+Repeat with `--devices 0,1,2,3` on a four-GPU node and pass both JSON files per
+build to `compare`. The reference variant uses a conservative per-gate
+communication schedule. For each primary metric the comparator requires a
+geometric mean runtime ratio of at most 0.80 on mixed-shard cases. It checks
+numerical parity and a 5% per-case regression limit for both mixed and local
+cases.

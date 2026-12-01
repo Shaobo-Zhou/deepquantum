@@ -69,23 +69,31 @@ def resolve_sdk(backend: str) -> tuple[Path, Path]:
     return header.resolve().parent, library.resolve()
 
 
-def load_gpu_executor(backend: str = 'auto') -> ModuleType:
+def load_gpu_executor(backend: str = 'auto', *, distributed: bool = False) -> ModuleType:
     """Build on first use and reuse PyTorch's extension cache thereafter.
 
     PyTorch's extension builder configures the compilers, architecture, and ABI.
     CoreX-specific device compiler flags are applied only for ixquantum.
     """
     backend = resolve_backend(backend)
+    if distributed and backend != 'ixquantum':
+        raise ValueError('the distributed GPU executor requires ixquantum')
     include, library = resolve_sdk(backend)
     try:
         from torch.utils.cpp_extension import load
     except ImportError as exc:
         raise RuntimeError(f'Install the DeepQuantum build extra: pip install "deepquantum[{backend}]"') from exc
     source = Path(__file__).parent
+    suffix = '_distributed' if distributed else ''
+    sources = (
+        ['_distributed_executor.cpp', 'distributed_kernels.cu']
+        if distributed
+        else ['_gpu_executor.cpp', 'adjoint_kernels.cu']
+    )
     try:
         return load(
-            name=f'deepquantum_gpu_executor_{backend}',
-            sources=[str(source / '_gpu_executor.cpp'), str(source / 'adjoint_kernels.cu')],
+            name=f'deepquantum_gpu_executor_{backend}{suffix}',
+            sources=[str(source / filename) for filename in sources],
             extra_include_paths=[str(include)],
             extra_cflags=['-O3', '-std=c++17'],
             extra_cuda_cflags=['-O3', '-std=c++17'] + (['-x', 'ivcore'] if backend == 'ixquantum' else []),
