@@ -73,6 +73,7 @@ def load_gpu_executor(backend: str = 'auto') -> ModuleType:
     """Build on first use and reuse PyTorch's extension cache thereafter.
 
     PyTorch's extension builder configures the compilers, architecture, and ABI.
+    The cuquantum backend also uses the builder's default C++ standard.
     CoreX-specific device compiler flags are applied only for ixquantum.
     """
     backend = resolve_backend(backend)
@@ -82,13 +83,14 @@ def load_gpu_executor(backend: str = 'auto') -> ModuleType:
     except ImportError as exc:
         raise RuntimeError(f'Install the DeepQuantum build extra: pip install "deepquantum[{backend}]"') from exc
     source = Path(__file__).parent
+    cflags = ['-O3', '-std=c++17'] if backend == 'ixquantum' else ['-O3']
     try:
         return load(
             name=f'deepquantum_gpu_executor_{backend}',
             sources=[str(source / '_gpu_executor.cpp'), str(source / 'adjoint_kernels.cu')],
             extra_include_paths=[str(include)],
-            extra_cflags=['-O3', '-std=c++17'],
-            extra_cuda_cflags=['-O3', '-std=c++17'] + (['-x', 'ivcore'] if backend == 'ixquantum' else []),
+            extra_cflags=cflags,
+            extra_cuda_cflags=cflags + (['-x', 'ivcore'] if backend == 'ixquantum' else []),
             extra_ldflags=[str(library), f'-Wl,-rpath,{library.parent}'],
             with_cuda=True,
             verbose=False,

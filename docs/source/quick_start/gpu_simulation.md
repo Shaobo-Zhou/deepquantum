@@ -123,4 +123,9 @@ Runtime data encoding, batches, density matrices, noise, mid-circuit measurement
 Individual inverse gates are supported; whole-circuit `inverse()` and circuit addition with `+` are not.
 
 Updating trainable parameter values does not require recompilation.
+Changing a gate's wires or controls with `set_wires()` or `set_controls()` rebuilds the plan on the next execution.
 After directly changing a fixed gate parameter or matrix, call `circuit.invalidate()` before the next execution.
+Construct a new circuit to change the qubit count.
+
+A GPU circuit can load a `QubitCircuit` checkpoint after you construct the same supported circuit structure.
+A saved default zero state keeps implicit zero initialization when loaded into a default-initialized GPU circuit.

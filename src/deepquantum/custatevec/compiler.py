@@ -10,7 +10,8 @@ from typing import Any
 import numpy as np
 import torch
 
-from ..gate import Barrier
+from ..gate import Barrier, CombinedSingleGate, PauliX, PauliY, PauliZ
+from ..layer import Observable
 from ..operation import Gate
 
 OP_MATRIX = 0
@@ -29,6 +30,11 @@ _PAULI = {
     'Ryy': (2, 2),
     'Rzz': (3, 3),
     'MultiRZ': None,
+}
+_OBSERVABLE_GATES = {
+    PauliX: ('x', ((0, 1), (1, 0))),
+    PauliY: ('y', ((0, -1j), (1j, 0))),
+    PauliZ: ('z', ((1, 0), (0, -1))),
 }
 
 
@@ -50,7 +56,8 @@ class CompiledCircuitPlan:
     gradient_kinds: np.ndarray
     generator_coeffs: np.ndarray
     parameter_sources: tuple[torch.Tensor, ...]
-    input_bindings: tuple[tuple[Gate, attrgetter, torch.Tensor, bool], ...]
+    structure: tuple[Any, ...]
+    input_bindings: tuple[tuple[torch.nn.Module, attrgetter, torch.Tensor, bool], ...]
     observable_paulis: tuple[tuple[int, ...], ...]
     observable_bits: tuple[tuple[int, ...], ...]
     observable_matrix: torch.Tensor | None
@@ -79,8 +86,50 @@ def _custatevec_bits(nqubit: int, wires: tuple[int, ...]) -> tuple[int, ...]:
     return tuple(reversed([nqubit - wire - 1 for wire in wires]))
 
 
+def _gate_structure(gate: Gate) -> tuple[Any, ...]:
+    if not isinstance(gate, Gate):
+        return id(gate), gate
+    children = tuple(_gate_structure(child) for child in gate.gates) if isinstance(gate, CombinedSingleGate) else ()
+    return (
+        id(gate),
+        gate,
+        gate.nqubit,
+        tuple(gate.wires),
+        tuple(getattr(gate, 'controls', ())),
+        gate.den_mat,
+        getattr(gate, 'condition', False),
+        getattr(gate, 'inv_mode', False),
+        children,
+    )
+
+
+def _observable_spec(observable: Any) -> tuple[tuple[int, ...], tuple[str, ...]]:
+    wires = tuple(wire[0] if isinstance(wire, list) else wire for wire in observable.wires)
+    return wires, tuple(observable.basis)
+
+
+def circuit_structure(circuit: Any) -> tuple[Any, ...]:
+    """Snapshot the mutable structure that determines the compiled instructions."""
+    return (
+        circuit.nqubit,
+        circuit.den_mat,
+        circuit.mps,
+        circuit.reupload,
+        circuit.ndata,
+        bool(circuit.encoders),
+        (id(circuit.init_state), circuit.init_state),
+        tuple(_gate_structure(gate) for gate in circuit.operators),
+        tuple(
+            (id(obs), obs, obs.nqubit, obs.den_mat, tuple(_gate_structure(gate) for gate in obs.gates))
+            if isinstance(obs, Observable)
+            else (id(obs), obs, _observable_spec(obs))
+            for obs in circuit.observables
+        ),
+    )
+
+
 def compile_pauli_observables(
-    nqubit: int, observables: list[Any] | tuple[Any, ...]
+    nqubit: int, observables: list[Any] | tuple[Any, ...], *, use_gates: bool = False
 ) -> tuple[tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...]]:
     """Validate DQ Pauli observables and map wire-0-as-MSB to cuStateVec bits."""
     mapping = {'x': 1, 'y': 2, 'z': 3}
@@ -88,8 +137,15 @@ def compile_pauli_observables(
     bits: list[tuple[int, ...]] = []
     for index, observable in enumerate(observables):
         try:
-            wires = tuple(wire[0] if isinstance(wire, list) else wire for wire in observable.wires)
-            basis = tuple(observable.basis)
+            if use_gates and isinstance(observable, Observable):
+                if observable.den_mat or any(
+                    len(gate.wires) != 1 or gate.controls or gate.condition or gate.den_mat for gate in observable.gates
+                ):
+                    raise ValueError('observable must contain single-wire Pauli gates')
+                wires = tuple(gate.wires[0] for gate in observable.gates)
+                basis = tuple(_OBSERVABLE_GATES[type(gate)][0] for gate in observable.gates)
+            else:
+                wires, basis = _observable_spec(observable)
             if len(wires) != len(basis) or not wires:
                 raise ValueError('observable must contain one non-empty Pauli basis string')
             normalized_wires = tuple(int(wire) for wire in wires)
@@ -137,7 +193,12 @@ def _compile_observables(
 
     if not circuit.observables:
         return (), (), None, ()
-    paulis, bits = compile_pauli_observables(circuit.nqubit, tuple(circuit.observables))
+    for observable in circuit.observables:
+        if isinstance(observable, Observable) and (
+            observable.nqubit != circuit.nqubit or any(gate.nqubit != circuit.nqubit for gate in observable.gates)
+        ):
+            raise ValueError('observable qubit count must match the circuit')
+    paulis, bits = compile_pauli_observables(circuit.nqubit, tuple(circuit.observables), use_gates=True)
     return paulis, bits, None, ()
 
 
@@ -166,7 +227,9 @@ def compile_circuit(circuit: Any) -> CompiledCircuitPlan:
     parameter_indices: list[int] = []
     parameter_scales: list[float] = []
     parameter_sources: list[torch.Tensor] = []
-    input_names: list[tuple[Gate, str]] = []
+    input_names: list[tuple[torch.nn.Module, str]] = []
+    if not zero_initial:
+        input_names.append((circuit.init_state, 'state'))
     # Distinct autograd leaves can share storage. Only merge the same object.
     parameter_slots: dict[int, int] = {}
     gradient_kinds: list[int] = []
@@ -175,6 +238,10 @@ def compile_circuit(circuit: Any) -> CompiledCircuitPlan:
     for index, gate in enumerate(circuit.operators):
         if type(gate) is Barrier:
             continue
+        if not isinstance(gate, Gate):
+            raise _error(index, gate, 'only quantum gates are supported')
+        if gate.nqubit != circuit.nqubit:
+            raise _error(index, gate, 'gate qubit count must match the circuit')
         if getattr(gate, 'den_mat', False) or getattr(gate, 'condition', False):
             raise _error(index, gate, 'density-matrix and conditional operations are unsupported')
         wires = tuple(int(wire) for wire in getattr(gate, 'wires', []))
@@ -303,6 +370,17 @@ def compile_circuit(circuit: Any) -> CompiledCircuitPlan:
         diagonals.append(diagonal)
 
     observable_paulis, observable_bits, observable_matrix, observable_matrix_bits = _compile_observables(circuit)
+    for observable in circuit.observables:
+        if isinstance(observable, Observable):
+            for gate in observable.gates:
+                matrix = gate.matrix
+                if isinstance(matrix, torch.Tensor) and not matrix.requires_grad:
+                    entries = _OBSERVABLE_GATES[type(gate)][1]
+                    expected = torch.tensor(entries, dtype=torch.complex64, device=matrix.device)
+                    if torch.equal(matrix, expected):
+                        input_names.append((gate, 'matrix'))
+                        continue
+                raise ValueError('Pauli observables require fixed standard Pauli matrices. Use observable_matrix().')
     # Capture after update_matrix(), which can replace the gate's matrix buffer.
     input_bindings = []
     for gate, name in input_names:
@@ -324,6 +402,7 @@ def compile_circuit(circuit: Any) -> CompiledCircuitPlan:
         gradient_kinds=np.asarray(gradient_kinds, dtype=np.int32),
         generator_coeffs=np.asarray(generator_coeffs, dtype=np.float64),
         parameter_sources=tuple(parameter_sources),
+        structure=circuit_structure(circuit),
         input_bindings=tuple(input_bindings),
         observable_paulis=observable_paulis,
         observable_bits=observable_bits,

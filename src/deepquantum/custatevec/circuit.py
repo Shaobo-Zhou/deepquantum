@@ -11,7 +11,7 @@ from torch import nn
 
 from ..circuit import QubitCircuit
 from ..operation import Gate
-from .compiler import CompiledCircuitPlan, compile_circuit, compile_pauli_observables
+from .compiler import CompiledCircuitPlan, circuit_structure, compile_circuit, compile_pauli_observables
 from .loader import load_gpu_executor, resolve_backend
 
 
@@ -58,6 +58,7 @@ class QubitCircuitGPU(QubitCircuit):
         if index >= torch.cuda.device_count():
             raise ValueError(f'CUDA device {index} is not visible')
         super().__init__(nqubit=nqubit, init_state=init_state, name=name, shots=shots)
+        self._execution_nqubit = nqubit
         self.gpu_device = torch.device('cuda', index)
         self.gpu_backend = gpu_backend
         self._compiled_plan: CompiledCircuitPlan | None = None
@@ -65,10 +66,14 @@ class QubitCircuitGPU(QubitCircuit):
         self._matrix_observable: tuple[torch.Tensor, tuple[int, ...]] | None = None
         self._plan_dirty = True
 
+    def set_nqubit(self, nqubit: int) -> None:
+        """Keep the qubit count fixed for the lifetime of the circuit."""
+        if nqubit != self._execution_nqubit:
+            raise ValueError('QubitCircuitGPU qubit count is fixed; construct a new circuit')
+
     def set_init_state(self, init_state: Any) -> None:
         """Set a fixed initial state, allocating the zero state only on execution."""
-        self._compiled_zero_initial = isinstance(init_state, str) and init_state == 'zeros'
-        if self._compiled_zero_initial:
+        if isinstance(init_state, str) and init_state == 'zeros':
             self.init_state = _ZeroState(self.nqubit)
         else:
             super().set_init_state(init_state)
@@ -111,6 +116,8 @@ class QubitCircuitGPU(QubitCircuit):
 
     def compile(self) -> QubitCircuitGPU:
         """Compile the circuit structure; parameter values remain dynamic."""
+        if self.nqubit != self._execution_nqubit:
+            raise ValueError('QubitCircuitGPU qubit count is fixed; construct a new circuit')
         plan = compile_circuit(self)
         self.invalidate()
         self._ensure_executor_resources()
@@ -132,7 +139,7 @@ class QubitCircuitGPU(QubitCircuit):
             None if plan.observable_matrix is None else plan.observable_matrix.to(self.gpu_device),
             list(plan.observable_matrix_bits),
             None
-            if self._compiled_zero_initial
+            if isinstance(self.init_state, _ZeroState)
             else self.init_state.state.reshape(-1)
             .detach()
             .to(device=self.gpu_device, dtype=torch.complex64)
@@ -312,18 +319,21 @@ class QubitCircuitGPU(QubitCircuit):
         """Create the native executor on first use."""
         if self._executor is None:
             module = load_gpu_executor(self.gpu_backend)
-            self._executor = module.GPUCircuitExecutor(self.nqubit, self.gpu_device.index or 0)
+            self._executor = module.GPUCircuitExecutor(self._execution_nqubit, self.gpu_device.index or 0)
 
     def _ensure_compiled(self) -> None:
         if self._plan_dirty or self._executor is None or self._plan_inputs_changed():
             self.compile()
 
     def _plan_inputs_changed(self) -> bool:
-        if self._compiled_plan is None:
+        plan = self._compiled_plan
+        if plan is None or plan.structure != circuit_structure(self):
             return True
-        for gate, read_input, tensor, requires_grad in self._compiled_plan.input_bindings:
+        if self._matrix_observable is not None and self._matrix_observable[0].requires_grad:
+            return True
+        for module, read_input, tensor, requires_grad in plan.input_bindings:
             try:
-                current = read_input(gate)
+                current = read_input(module)
             except AttributeError:
                 return True
             if current is not tensor or current.requires_grad != requires_grad:
@@ -364,10 +374,32 @@ class QubitCircuitGPU(QubitCircuit):
         self.invalidate()
         return super()._apply(fn)
 
-    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+    def _load_from_state_dict(self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any) -> None:
         # This hook also runs when a parent module loads the circuit's checkpoint.
         self.invalidate()
-        super()._load_from_state_dict(*args, **kwargs)
+        key = f'{prefix}init_state.state'
+        if isinstance(self.init_state, _ZeroState) and key in state_dict:
+            state = state_dict[key]
+            dimension = 1 << self.nqubit
+            if (
+                not isinstance(state, torch.Tensor)
+                or state.dtype not in (torch.complex64, torch.complex128)
+                or state.shape not in ((dimension,), (dimension, 1), (1, dimension, 1))
+                or state.requires_grad
+            ):
+                raise RuntimeError(f'{key} must be one fixed pure complex statevector of size {dimension}')
+            vector = state.reshape(-1)
+            first = vector[0].item()
+            tail_nonzero = torch.count_nonzero(vector[1:]).item()
+            if first == 1 and not tail_nonzero:
+                # A default CPU circuit saves the explicit state that the GPU stores implicitly.
+                del state_dict[key]
+            else:
+                if (first == 0 and not tail_nonzero) or not torch.isfinite(vector).all():
+                    raise RuntimeError(f'{key} must be finite and nonzero')
+                self.set_init_state(vector)
+                state_dict[key] = vector.reshape_as(self.init_state.state)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def __del__(self) -> None:
         with suppress(Exception):

@@ -662,6 +662,159 @@ def test_checkpoint_recompiles_nested_circuit(gpu, assign, trainable):
         assert abs(circuit.operators[0].theta.grad.item() + math.sin(1.0)) < 1e-4
 
 
+@pytest.mark.parametrize('setter', ['set_wires', 'set_controls'])
+def test_compiled_gate_setters_follow_cpu(gpu, setter):
+    actual, reference = gpu(3), dq.QubitCircuit(3)
+    for circuit in (actual, reference):
+        circuit.x(0)
+        circuit.x(2, controls=0)
+    torch.testing.assert_close(actual().cpu(), reference())
+    plan = actual._compiled_plan
+    for circuit in (actual, reference):
+        getattr(circuit.operators[1], setter)(1)
+    torch.testing.assert_close(actual().cpu(), reference())
+    assert actual._compiled_plan is not plan
+    plan = actual._compiled_plan
+    actual()
+    assert actual._compiled_plan is plan
+
+
+@pytest.mark.parametrize('mutation', ['append', 'replace', 'delete', 'reorder'])
+def test_compiled_operator_sequence_changes_follow_cpu(gpu, mutation):
+    actual, reference = gpu(2), dq.QubitCircuit(2)
+    for circuit in (actual, reference):
+        circuit.x(0)
+        circuit.h(0)
+    actual()
+    for circuit in (actual, reference):
+        ops = circuit.operators
+        if mutation == 'append':
+            ops.append(dq.PauliX(nqubit=2, wires=1, tsr_mode=True))
+        elif mutation == 'replace':
+            ops[0] = dq.PauliX(nqubit=2, wires=1, tsr_mode=True)
+        elif mutation == 'delete':
+            del ops[0]
+        else:
+            ops[0], ops[1] = ops[1], ops[0]
+    torch.testing.assert_close(actual().cpu(), reference())
+
+
+def test_compiled_combined_gate_add_follows_cpu(gpu):
+    from deepquantum.gate import CombinedSingleGate
+
+    actual, reference = gpu(1), dq.QubitCircuit(1)
+    for circuit in (actual, reference):
+        circuit.add(CombinedSingleGate([dq.PauliX()], wires=0))
+    actual()
+    for circuit in (actual, reference):
+        circuit.operators[0].add(dq.PauliX())
+    torch.testing.assert_close(actual().cpu(), reference())
+
+
+def test_compiled_gate_replacement_checks_object_identity(gpu):
+    class EqualGate(dq.PauliX):
+        def __eq__(self, other):
+            return isinstance(other, EqualGate)
+
+        __hash__ = object.__hash__
+
+    circuit = gpu(1)
+    circuit.add(EqualGate())
+    circuit()
+    replacement = EqualGate()
+    replacement.matrix = dq.PauliZ().matrix
+    circuit.operators[0] = replacement
+    assert circuit().abs().argmax().item() == 0
+
+
+@pytest.mark.parametrize('replace', [False, True])
+def test_compiled_observable_changes_follow_cpu(gpu, replace):
+    from deepquantum.layer import Observable
+
+    actual, reference = gpu(2), dq.QubitCircuit(2)
+    for circuit in (actual, reference):
+        circuit.x(0)
+        circuit.observable(0, 'z')
+    actual()
+    for circuit in (actual, reference):
+        if replace:
+            circuit.observables[0] = Observable(nqubit=2, wires=0, basis='x')
+        else:
+            circuit.observables[0].set_wires(1)
+    actual()
+    reference()
+    torch.testing.assert_close(actual.expectation().cpu(), reference.expectation())
+
+
+def test_compiled_pauli_observable_rejects_replaced_matrix(gpu):
+    circuit = gpu(1)
+    circuit.observable(0, 'z')
+    circuit()
+    circuit.observables[0].gates[0].matrix = dq.PauliX().matrix
+    with pytest.raises(ValueError, match='standard Pauli matrices'):
+        circuit()
+
+
+def test_gate_setter_invalidates_pending_backward(gpu):
+    circuit = gpu(2)
+    circuit.ry(0)
+    circuit.observable(0, 'z')
+    value = circuit.expectation().sum()
+    circuit.operators[0].set_wires(1)
+    with pytest.raises(RuntimeError, match='changed or closed'):
+        value.backward()
+
+
+@pytest.mark.parametrize('object_name', ['circuit', 'gate', 'observable'])
+def test_compiled_qubit_count_change_rejected(gpu, object_name):
+    circuit = gpu(2)
+    circuit.x(0)
+    circuit.observable(0, 'z')
+    circuit()
+    with pytest.raises(ValueError, match='qubit count'):
+        if object_name == 'circuit':
+            circuit.set_nqubit(3)
+        else:
+            operation = circuit.operators[0] if object_name == 'gate' else circuit.observables[0]
+            operation.set_nqubit(3)
+            circuit()
+
+
+@pytest.mark.parametrize('initial', [False, True])
+def test_compiled_fixed_input_cannot_require_grad(gpu, initial):
+    if initial:
+        circuit = gpu(1, init_state='equal')
+        tensor = circuit.init_state.state
+    else:
+        tensor = torch.diag(torch.tensor([1.0, -1.0]))
+        circuit = gpu(1)
+        circuit.observable_matrix(tensor, 0)
+    circuit()
+    tensor.requires_grad_(True)
+    with pytest.raises(ValueError, match='fixed torch.Tensor|non-differentiable'):
+        circuit()
+
+
+@pytest.mark.parametrize('initial', ['zeros', 'ghz'])
+@pytest.mark.parametrize('assign', [False, True])
+def test_strict_cpu_checkpoint_loads_into_default_gpu_circuit(gpu, initial, assign):
+    actual, reference = gpu(2), dq.QubitCircuit(2, init_state=initial)
+    actual.ry(1)
+    reference.ry(1)
+    actual()
+    checkpoint = torch.nn.ModuleDict({'circuit': reference}).state_dict()
+    loaded = torch.nn.ModuleDict({'circuit': actual})
+    loaded.load_state_dict(checkpoint, strict=True, assign=assign)
+    assert 'circuit.init_state.state' in checkpoint
+    torch.testing.assert_close(actual().cpu(), reference())
+    if initial == 'zeros':
+        assert actual.memory_report()['initial_snapshot_bytes'] == 0
+        assert 'init_state.state' not in actual.state_dict()
+    checkpoint['circuit.invalid_key'] = torch.tensor(0)
+    with pytest.raises(RuntimeError, match='invalid_key'):
+        loaded.load_state_dict(checkpoint, strict=True, assign=assign)
+
+
 def test_checkpoint_invalidates_pending_backward(gpu):
     circuit = gpu(1)
     circuit.rx(0)

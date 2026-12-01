@@ -74,7 +74,12 @@ def test_backend_build_configuration(tmp_path, monkeypatch, backend):
     load_gpu_executor(backend)
     assert calls[0]['name'] == f'deepquantum_gpu_executor_{backend}'
     assert [Path(p).name for p in calls[0]['sources']] == ['_gpu_executor.cpp', 'adjoint_kernels.cu']
-    assert ('ivcore' in calls[0]['extra_cuda_cflags']) == (backend == 'ixquantum')
+    if backend == 'ixquantum':
+        assert calls[0]['extra_cflags'] == ['-O3', '-std=c++17']
+        assert calls[0]['extra_cuda_cflags'] == ['-O3', '-std=c++17', '-x', 'ivcore']
+    else:
+        assert calls[0]['extra_cflags'] == ['-O3']
+        assert calls[0]['extra_cuda_cflags'] == ['-O3']
     assert calls[0]['extra_ldflags'][0] == str(tmp_path / 'libcustatevec.so.1')
 
 
@@ -142,6 +147,14 @@ def test_compiler_rejects_invalid_observable():
 
     with pytest.raises(ValueError, match='unique circuit wires'):
         compile_pauli_observables(2, [SimpleNamespace(wires=[0, 0], basis='zz')])
+
+
+def test_external_pauli_observable_uses_wire_and_basis_description():
+    from deepquantum.custatevec.compiler import compile_pauli_observables
+    from deepquantum.layer import Observable
+
+    observable = Observable(nqubit=1, wires=0, basis='z', den_mat=True)
+    assert compile_pauli_observables(2, [observable]) == (((3,),), ((1,),))
 
 
 def test_specialized_api_dispatch():
