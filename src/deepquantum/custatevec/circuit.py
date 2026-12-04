@@ -1,271 +1,218 @@
-"""Compiled single-GPU statevector circuits and adjoint differentiation."""
+"""Compiled single-GPU statevector execution and adjoint differentiation."""
 
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import suppress
+from collections.abc import Sequence
 from typing import Any
 
 import torch
-from torch import nn
 
 from ..circuit import QubitCircuit
-from ..operation import Gate
-from .compiler import CompiledCircuitPlan, circuit_structure, compile_circuit, compile_pauli_observables
+from ..qmath import measure as measure_state
+from .compiler import compile_circuit, compile_pauli_observables
 from .loader import load_gpu_executor, resolve_backend
 
 
-class QubitCircuitGPU(QubitCircuit):
-    """Compile a pure statevector circuit for one NVIDIA or Iluvatar GPU.
+def compile_gpu(
+    circuit: QubitCircuit, *, backend: str = 'auto', device: str | torch.device | None = None
+) -> QubitCircuitGPU:
+    """Compile a DeepQuantum circuit for execution on one GPU.
 
-    Gate construction follows :class:`QubitCircuit`. The native executor owns the
-    returned state storage; call ``clone()`` to retain a state across executions.
-    Qubit 0 is the most significant statevector bit, as in :class:`QubitCircuit`.
-    Only expectation values support differentiation, using a first-order adjoint.
-
-    Args:
-        nqubit: Number of qubits, from 1 to 30, subject to device memory.
-        init_state: Fixed initial state or ``'zeros'``. It cannot require gradients.
-        name: Circuit name.
-        shots: Default number of terminal measurement samples.
-        device: Fixed CUDA-compatible execution device. Defaults to the current device.
-        dtype: Statevector precision. Only ``torch.complex64`` is supported.
-        backend: ``'auto'``, ``'cuquantum'``, or ``'ixquantum'``; selected from the PyTorch build in auto mode.
+    Gates, fixed values, the initial state and observables are captured at compile
+    time. Trainable angles remain bound to the original tensors. Compile again
+    after changing the structure or replacing a parameter object.
     """
+    return QubitCircuitGPU(circuit, backend=backend, device=device)
+
+
+class QubitCircuitGPU:
+    """Execute a compiled pure-state circuit on one cuQuantum or ixquantum device."""
 
     def __init__(
-        self,
-        nqubit: int,
-        init_state: Any = 'zeros',
-        name: str | None = None,
-        shots: int = 1024,
-        *,
-        device: str | torch.device | None = None,
-        dtype: torch.dtype = torch.complex64,
-        backend: str = 'auto',
+        self, circuit: QubitCircuit, *, backend: str = 'auto', device: str | torch.device | None = None
     ) -> None:
-        if not isinstance(nqubit, int) or isinstance(nqubit, bool) or (not 1 <= nqubit <= 30):
-            raise ValueError('nqubit must be an integer in [1, 30]')
-        if dtype != torch.complex64:
-            raise ValueError('QubitCircuitGPU supports torch.complex64 only')
+        if not isinstance(circuit, QubitCircuit):
+            raise TypeError('compile_gpu expects a QubitCircuit')
+        if not 1 <= circuit.nqubit <= 30:
+            raise ValueError('nqubit must be in [1, 30]')
         selected = torch.device('cuda' if device is None else device)
         if selected.type != 'cuda':
             raise ValueError('QubitCircuitGPU requires a CUDA-compatible device')
-        gpu_backend = resolve_backend(backend)
+        self.gpu_backend = resolve_backend(backend)
         if not torch.cuda.is_available():
-            raise RuntimeError(f'QubitCircuitGPU requires an available GPU for {gpu_backend}')
+            raise RuntimeError(f'QubitCircuitGPU requires an available GPU for {self.gpu_backend}')
         index = torch.cuda.current_device() if selected.index is None else selected.index
         if index >= torch.cuda.device_count():
             raise ValueError(f'CUDA device {index} is not visible')
-        super().__init__(nqubit=nqubit, init_state=init_state, name=name, shots=shots)
-        self._execution_nqubit = nqubit
         self.gpu_device = torch.device('cuda', index)
-        self.gpu_backend = gpu_backend
-        self._compiled_plan: CompiledCircuitPlan | None = None
-        self._executor: Any = None
-        self._matrix_observable: tuple[torch.Tensor, tuple[int, ...]] | None = None
-        self._plan_dirty = True
-
-    def set_nqubit(self, nqubit: int) -> None:
-        """Keep the qubit count fixed for the lifetime of the circuit."""
-        if nqubit != self._execution_nqubit:
-            raise ValueError('QubitCircuitGPU qubit count is fixed; construct a new circuit')
-
-    def set_init_state(self, init_state: Any) -> None:
-        """Set a fixed initial state, allocating the zero state only on execution."""
-        if isinstance(init_state, str) and init_state == 'zeros':
-            self.init_state = _ZeroState(self.nqubit)
-        else:
-            super().set_init_state(init_state)
-            if self.init_state.state.requires_grad:
-                raise ValueError('QubitCircuitGPU does not support differentiable initial states')
-        self._plan_dirty = True
-        self.state = None
-
-    def add(self, *args: Any, **kwargs: Any) -> Any:
-        result = super().add(*args, **kwargs)
-        self.invalidate()
-        return result
-
-    def init_para(self) -> None:
-        """Reinitialize the gate parameters and invalidate the compiled plan."""
-        self.invalidate()
-        super().init_para()
-
-    def multirz(self, wires: list[int], inputs: Any = None, controls: int | list[int] | None = None) -> None:
-        """Add a multi-qubit Z Pauli rotation."""
-        wire_list = list(wires)
-        if not wire_list:
-            raise ValueError('MultiRZ requires at least one target wire')
-        self.add(
-            MultiRZ(inputs=inputs, nqubit=self.nqubit, wires=wire_list, controls=controls, requires_grad=inputs is None)
-        )
-
-    def reset_circuit(self, init_state: Any = 'zeros') -> None:
-        """Reset gates, observables, and the compiled state."""
-        super().reset_circuit(init_state)
-        self._matrix_observable = None
-        self.invalidate()
-
-    def __add__(self, rhs: Any) -> QubitCircuitGPU:
-        raise NotImplementedError('QubitCircuitGPU does not support circuit addition; add gates to one circuit')
-
-    def inverse(self, encode: bool = False) -> QubitCircuitGPU:
-        """Reject whole-circuit inversion; individual inverse gates are supported."""
-        raise NotImplementedError('QubitCircuitGPU does not support circuit inverse(); add individual inverse gates')
-
-    def compile(self) -> QubitCircuitGPU:
-        """Compile the circuit structure; parameter values remain dynamic."""
-        if self.nqubit != self._execution_nqubit:
-            raise ValueError('QubitCircuitGPU qubit count is fixed; construct a new circuit')
-        plan = compile_circuit(self)
-        self.invalidate()
-        self._ensure_executor_resources()
+        self.nqubit = circuit.nqubit
+        self.shots = circuit.shots
+        plan = compile_circuit(circuit)
+        self._parameter_sources = plan.parameter_sources
+        self._parameter_count = sum(p.numel() for p in plan.parameter_sources)
+        self._observable_paulis = plan.observable_paulis
+        self._observable_bits = plan.observable_bits
+        self._encoding = plan.encoding
+        with torch.inference_mode(False), torch.enable_grad():
+            self._last_data = None if plan.encoding is None else plan.encoding.default_data.to(self.gpu_device)
+        self._batch_version: int | None = None
+        self.state: torch.Tensor | None = None
+        self._forward_inputs: tuple[torch.Tensor, ...] = ()
+        module = load_gpu_executor(self.gpu_backend)
+        self._executor = module.GPUCircuitExecutor(self.nqubit, index)
         self._executor.compile(
             plan.opcodes.tolist(),
-            [list(x) for x in plan.targets],
-            [list(x) for x in plan.controls],
-            [None if x is None else x.to(self.gpu_device) for x in plan.matrices],
-            [list(x) for x in plan.permutations],
-            [list(x) for x in plan.diagonals],
+            plan.targets,
+            plan.controls,
+            [None if m is None else m.to(self.gpu_device) for m in plan.matrices],
+            plan.permutations,
+            plan.diagonals,
             plan.angles.tolist(),
-            [list(x) for x in plan.paulis],
+            plan.paulis,
             plan.parameter_indices.tolist(),
             plan.parameter_scales.tolist(),
             plan.gradient_kinds.tolist(),
             plan.generator_coeffs.tolist(),
-            [list(x) for x in plan.observable_paulis],
-            [list(x) for x in plan.observable_bits],
-            None if plan.observable_matrix is None else plan.observable_matrix.to(self.gpu_device),
-            list(plan.observable_matrix_bits),
-            None
-            if isinstance(self.init_state, _ZeroState)
-            else self.init_state.state.reshape(-1)
-            .detach()
-            .to(device=self.gpu_device, dtype=torch.complex64)
-            .contiguous(),
+            plan.observable_paulis,
+            plan.observable_bits,
+            None if plan.initial_state is None else plan.initial_state.to(self.gpu_device),
         )
-        self._compiled_plan = plan
-        self._plan_dirty = False
-        self.state = None
-        return self
 
-    def invalidate(self) -> None:
-        """Mark compiled Python gate structure or fixed data changed; the next call recompiles."""
-        self._plan_dirty = True
-        self.state = None
+    def __call__(self, data: torch.Tensor | None = None, *, parameters: torch.Tensor | None = None) -> torch.Tensor:
+        """Evolve one state or a batch with per-sample encoder data and shared weights.
 
-    def close(self) -> None:
-        """Release native resources and invalidate the state, including on cleanup errors."""
-        if getattr(self, '_executor', None) is not None:
-            try:
-                self._executor.close()
-            finally:
-                self._executor = None
-                self.invalidate()
-
-    def memory_report(self) -> dict[str, Any]:
-        """Report statevector requirements and current native allocations."""
-        result = {'one_state_bytes': 8 * (1 << self.nqubit)}
-        if self._executor is not None:
-            result.update(dict(self._executor.memory_report()))
-        return result
-
-    def observable(self, *args: Any, **kwargs: Any) -> None:
-        super().observable(*args, **kwargs)
-        self.invalidate()
-
-    def observable_matrix(self, matrix: torch.Tensor, wires: int | list[int]) -> None:
-        """Register one fixed Hermitian matrix observable for exact expectation.
-
-        Matrix expectations are non-differentiable and cannot be combined with
-        Pauli ``observable()`` entries.
+        A one-dimensional input returns a borrowed state of shape (2**nqubit, 1);
+        a two-dimensional input returns (batch, 2**nqubit, 1). Use expectation()
+        for differentiable readout. Omitting data reuses the last encoded sample.
         """
-        if self.observables:
-            raise ValueError('observable_matrix() cannot be mixed with Pauli observable()')
-        if self._matrix_observable is not None:
-            raise ValueError('QubitCircuitGPU supports exactly one observable_matrix()')
-        wire_list = [wires] if isinstance(wires, int) else list(wires)
-        self._matrix_observable = (matrix, tuple(int(wire) for wire in wire_list))
-        self.invalidate()
+        weights = self._resolve_parameters(parameters)
+        encoding = self._encoding
+        if encoding is None:
+            # QubitCircuit ignores data on a circuit without encoders.
+            inputs = (weights,)
+            batched = False
+        else:
+            if data is None and encoding.ndata:
+                # Binding reads the cached CUDA sample before the next native execution.
+                self._executor.wait_for_state()
+            samples = self._last_data
+            if data is not None and encoding.ndata:
+                encoding.validate_data()
+                if not isinstance(data, torch.Tensor) or data.ndim not in (1, 2):
+                    raise ValueError('data must be a 1D sample or a 2D batch of samples')
+                if data.numel() == 0:
+                    raise ValueError('encoder data cannot be empty')
+                if data.shape[-1] < encoding.ndata and not encoding.reupload:
+                    raise ValueError(f'the circuit needs at least {encoding.ndata} input values per sample')
+                samples = data.to(self.gpu_device)
+                samples = samples[..., : encoding.ndata]
+            # Cache the sample before reupload so each forward builds its own gradient graph.
+            raw_samples = samples
+            if samples.shape[-1] < encoding.ndata:
+                indices = torch.arange(encoding.ndata, device=self.gpu_device) % samples.shape[-1]
+                samples = samples.index_select(-1, indices)
+            batched = samples.ndim == 2
+            if batched:
+                rows = [encoding.bind(row, weights) for row in samples]
+                scalar_rows, matrix_rows = zip(*rows, strict=True)
+                inputs = (torch.stack(scalar_rows), *(torch.stack(m) for m in zip(*matrix_rows, strict=True)))
+            else:
+                angles, matrices = encoding.bind(samples, weights)
+                inputs = (angles, *matrices)
 
-    def reset_observable(self) -> None:
-        super().reset_observable()
-        self._matrix_observable = None
-        self.invalidate()
-
-    def forward(self, data: torch.Tensor | None = None, state: Any = None) -> torch.Tensor:
-        """Execute the circuit and return a borrowed ``(2**nqubit, 1)`` state tensor.
-
-        Treat the returned tensor as read-only. Clone it to modify or retain it.
-        Runtime data encoding and external forward states are unsupported. Use
-        ``expectation()`` for differentiable results using adjoint gradients.
-        """
-        if data is not None or state is not None:
-            raise ValueError('QubitCircuitGPU accepts neither runtime data nor an external forward state')
-        self._ensure_compiled()
-        values = self._parameter_tensor()
-        self.state = None
-        self.state = self._executor.execute(values).reshape(-1, 1)
+        self._forget_forward()
+        if batched:
+            batch_size = inputs[0].shape[0]
+            states = torch.empty((batch_size, 1 << self.nqubit, 1), dtype=torch.complex64, device=self.gpu_device)
+            for i in range(batch_size):
+                states[i].copy_(self._execute(inputs[0][i], [m[i] for m in inputs[1:]]))
+            self.state = states
+            self._batch_version = None if states.is_inference() else states._version
+        else:
+            self.state = self._execute(inputs[0], inputs[1:])
+        if encoding is not None and encoding.ndata and data is not None:
+            self._last_data = (raw_samples[-1] if batched else raw_samples).clone()
+        self._forward_inputs = inputs if torch.is_grad_enabled() else tuple(t.detach() for t in inputs)
         return self.state
 
+    def _execute(self, angles: torch.Tensor, matrices: Sequence[torch.Tensor]) -> torch.Tensor:
+        if matrices:
+            self._executor.set_runtime_matrices([m.detach() for m in matrices])
+        return self._executor.execute(angles.detach()).reshape(-1, 1)
+
+    def expectation(self) -> torch.Tensor:
+        """Read Pauli expectations from the last forward, preserving first-order gradients."""
+        if not self._forward_inputs:
+            raise RuntimeError('expectation requires a completed forward pass')
+        if not self._observable_paulis:
+            raise ValueError('There is no compiled observable')
+        if torch.is_grad_enabled() and any(t.requires_grad for t in self._forward_inputs):
+            return _GPUAdjointExpectation.apply(self, *self._forward_inputs)
+        return self._read_expectations()
+
+    def _read_expectations(self) -> torch.Tensor:
+        if self.state.ndim == 2:
+            return self._executor.expectation()
+        return torch.stack(
+            [
+                self._executor.expectation_from_state(row.reshape(-1), self._observable_paulis, self._observable_bits)
+                for row in self.state
+            ]
+        )
+
+    def _forget_forward(self) -> None:
+        self.state = None
+        self._batch_version = None
+        self._forward_inputs = ()
+
+    def close(self) -> None:
+        """Release the native resources and any references to bound parameters."""
+        self._forget_forward()
+        self._parameter_sources = ()
+        self._parameter_count = 0
+        self._last_data = None
+        self._encoding = None
+        self._executor.close()
+
+    def memory_report(self) -> dict[str, int]:
+        """Report statevector requirements and current native allocations in bytes."""
+        return {'one_state_bytes': 8 * (1 << self.nqubit), **self._executor.memory_report()}
+
     def measure(
-        self,
-        shots: int | None = None,
-        with_prob: bool = False,
-        wires: int | list[int] | None = None,
-        block_size: int = 2**24,
-    ) -> dict[str, int] | None:
-        """Sample the terminal state without state collapse."""
-        del block_size
-        if with_prob:
-            raise ValueError('QubitCircuitGPU sampling supports with_prob=False only')
+        self, shots: int | None = None, with_prob: bool = False, wires: int | list[int] | None = None
+    ) -> dict | list[dict] | None:
+        """Sample terminal bit strings in logical wire order from the last forward."""
         if self.state is None:
             return None
         shots = self.shots if shots is None else int(shots)
         if shots <= 0:
             raise ValueError('shots must be positive')
-        selected_wires = list(range(self.nqubit)) if wires is None else wires
-        self.wires_measure = self._convert_indices(selected_wires)
-        bit_ordering = [self.nqubit - wire - 1 for wire in reversed(sorted(self.wires_measure))]
+        if wires is None:
+            wires = list(range(self.nqubit))
+        elif isinstance(wires, int):
+            wires = [wires]
+        if (
+            not wires
+            or len(set(wires)) != len(wires)
+            or any(not isinstance(w, int) or not 0 <= w < self.nqubit for w in wires)
+        ):
+            raise ValueError('wires must be non-empty, unique circuit wires')
+        if self.state.ndim == 3 or with_prob:
+            self._executor.wait_for_state()
+            result = measure_state(self.state, shots=shots, with_prob=with_prob, wires=wires)
+            self.shots = shots
+            return result
+        bit_ordering = [self.nqubit - wire - 1 for wire in sorted(wires, reverse=True)]
         randnums = torch.rand(shots, dtype=torch.float64, device='cpu')
         sampled = self._executor.sample(shots, bit_ordering, randnums)
         self.shots = shots
-        return {
-            format(int(value), f'0{len(self.wires_measure)}b'): int(count)
-            for value, count in Counter(sampled.tolist()).items()
-        }
-
-    def expectation(self, shots: int | None = None, *, parameters: torch.Tensor | None = None) -> torch.Tensor:
-        """Evaluate terminal observables, automatically using adjoint gradients.
-
-        When gradients are enabled and parameters require gradients, run a forward
-        pass and attach the adjoint backward. Otherwise read the existing state.
-        Explicit parameters are a packed CUDA float32 vector in first-use order,
-        with one entry per distinct trainable scalar. Explicit parameters always
-        trigger a new forward pass, including inside ``torch.no_grad()``.
-        """
-        if shots is not None:
-            raise ValueError('QubitCircuitGPU supports exact expectation only (shots=None)')
-        self._ensure_compiled()
-        if not self._compiled_plan.observable_paulis and self._compiled_plan.observable_matrix is None:
-            raise ValueError('There is no compiled observable')
-        values = self._resolve_parameters(parameters)
-        if torch.is_grad_enabled() and values.requires_grad:
-            if not self._compiled_plan.observable_paulis or self._compiled_plan.observable_matrix is not None:
-                raise ValueError('adjoint requires one or more terminal Pauli observables')
-            self.state = None
-            return _GPUAdjointExpectation.apply(values, self)
-        if parameters is not None:
-            self.state = None
-            self.state = self._executor.execute(values.detach()).reshape(-1, 1)
-        return self._executor.expectation()
+        return {format(value, f'0{len(wires)}b'): count for value, count in Counter(sampled.tolist()).items()}
 
     def expectation_from_state(self, state: torch.Tensor, observables: list[Any]) -> torch.Tensor:
         """Evaluate Pauli observables on an existing CUDA state.
 
-        This non-differentiable readout borrows the state for the duration of the
-        call and materializes conjugated views. Gate compilation and execution are skipped.
+        This non-differentiable readout borrows the supplied state for the duration of the call.
         """
         if not isinstance(state, torch.Tensor):
             raise TypeError('state must be a torch.Tensor')
@@ -287,7 +234,6 @@ class QubitCircuitGPU(QubitCircuit):
         except TypeError as exc:
             raise TypeError('observables must be an iterable of DeepQuantum Pauli observables') from exc
         paulis, bits = compile_pauli_observables(self.nqubit, observable_list)
-        self._ensure_executor_resources()
         with torch.no_grad():
             return self._executor.expectation_from_state(
                 state.reshape(-1), [list(value) for value in paulis], [list(value) for value in bits]
@@ -295,65 +241,47 @@ class QubitCircuitGPU(QubitCircuit):
 
     def adjoint_vjp(self, parameters: torch.Tensor | None, coefficients: torch.Tensor) -> torch.Tensor:
         """Compute the adjoint gradient of a weighted Pauli expectation."""
-        self._ensure_compiled()
-        if not self._compiled_plan.observable_paulis:
+        if not self._observable_paulis:
             raise ValueError('adjoint requires one or more terminal Pauli observables')
+        if self._encoding is not None:
+            return self.value_and_grad(parameters, coefficients)[1]
         values = self._resolve_parameters(parameters)
         weights = coefficients.to(self.gpu_device, torch.float32).reshape(-1).contiguous()
-        self.state = None
+        self._forget_forward()
         return self._executor.adjoint_vjp(values.detach(), weights)
 
     def value_and_grad(
         self, parameters: torch.Tensor | None, coefficients: torch.Tensor, constant: float = 0.0
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute weighted expectation value and adjoint gradient with one forward."""
-        self._ensure_compiled()
-        if not self._compiled_plan.observable_paulis:
+        if not self._observable_paulis:
             raise ValueError('adjoint requires one or more terminal Pauli observables')
+        if self._encoding is not None:
+            # The public packed vector contains weights only. Compose the native
+            # VJP with the same input bindings as a regular differentiable readout.
+            with torch.inference_mode(False), torch.enable_grad():
+                values = self._resolve_parameters(parameters).detach().clone().requires_grad_()
+                self(parameters=values)
+                result = self.expectation()
+                weights = coefficients.to(device=self.gpu_device, dtype=torch.float32).reshape(-1)
+                energy = torch.dot(result, weights) + constant
+                if values.numel():
+                    (gradient,) = torch.autograd.grad(energy, values)
+                else:
+                    gradient = torch.empty_like(values)
+                    self._forget_forward()
+                return energy.detach(), gradient
         values = self._resolve_parameters(parameters)
         weights = coefficients.to(self.gpu_device, torch.float32).reshape(-1).contiguous()
-        self.state = None
+        self._forget_forward()
         return self._executor.value_and_grad(values.detach(), weights, float(constant))
-
-    def _ensure_executor_resources(self) -> None:
-        """Create the native executor on first use."""
-        if self._executor is None:
-            module = load_gpu_executor(self.gpu_backend)
-            self._executor = module.GPUCircuitExecutor(self._execution_nqubit, self.gpu_device.index or 0)
-
-    def _ensure_compiled(self) -> None:
-        if self._plan_dirty or self._executor is None or self._plan_inputs_changed():
-            self.compile()
-
-    def _plan_inputs_changed(self) -> bool:
-        plan = self._compiled_plan
-        if plan is None or plan.structure != circuit_structure(self):
-            return True
-        if self._matrix_observable is not None and self._matrix_observable[0].requires_grad:
-            return True
-        for module, read_input, tensor, requires_grad in plan.input_bindings:
-            try:
-                current = read_input(module)
-            except AttributeError:
-                return True
-            if current is not tensor or current.requires_grad != requires_grad:
-                return True
-        return False
-
-    def _parameter_tensor(self) -> torch.Tensor:
-        """Pack dynamic values once per execution while preserving autograd edges."""
-        if not self._compiled_plan or not self._compiled_plan.parameter_sources:
-            return torch.empty(0, dtype=torch.float32, device=self.gpu_device)
-        values = [
-            value.reshape(()).to(dtype=torch.float32, device=self.gpu_device)
-            for value in self._compiled_plan.parameter_sources
-        ]
-        return torch.stack(values).contiguous()
 
     def _resolve_parameters(self, parameters: torch.Tensor | None) -> torch.Tensor:
         """Return the packed logical parameter vector used by the native plan."""
         if parameters is None:
-            return self._parameter_tensor()
+            if not self._parameter_sources:
+                return torch.empty(0, dtype=torch.float32, device=self.gpu_device)
+            return torch.cat([p.reshape(-1).to(self.gpu_device, torch.float32) for p in self._parameter_sources])
         if not isinstance(parameters, torch.Tensor):
             raise TypeError('parameters must be a torch.Tensor')
         if parameters.device != self.gpu_device:
@@ -362,127 +290,54 @@ class QubitCircuitGPU(QubitCircuit):
             raise TypeError('parameters must use torch.float32')
         if parameters.ndim != 1 or not parameters.is_contiguous():
             raise ValueError('parameters must be a contiguous one-dimensional tensor')
-        expected = len(self._compiled_plan.parameter_sources) if self._compiled_plan else 0
+        expected = self._parameter_count
         if parameters.numel() != expected:
             raise ValueError(f'expected {expected} logical parameters, got {parameters.numel()}')
         return parameters
 
-    def _apply(self, fn: Any) -> QubitCircuitGPU:
-        probe = fn(torch.empty(0, device=self.gpu_device))
-        if probe.device != self.gpu_device:
-            raise ValueError('QubitCircuitGPU execution device is fixed; construct a new circuit on the desired device')
-        self.invalidate()
-        return super()._apply(fn)
-
-    def _load_from_state_dict(self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any) -> None:
-        # This hook also runs when a parent module loads the circuit's checkpoint.
-        self.invalidate()
-        key = f'{prefix}init_state.state'
-        if isinstance(self.init_state, _ZeroState) and key in state_dict:
-            state = state_dict[key]
-            dimension = 1 << self.nqubit
-            if (
-                not isinstance(state, torch.Tensor)
-                or state.dtype not in (torch.complex64, torch.complex128)
-                or state.shape not in ((dimension,), (dimension, 1), (1, dimension, 1))
-                or state.requires_grad
-            ):
-                raise RuntimeError(f'{key} must be one fixed pure complex statevector of size {dimension}')
-            vector = state.reshape(-1)
-            first = vector[0].item()
-            tail_nonzero = torch.count_nonzero(vector[1:]).item()
-            if first == 1 and not tail_nonzero:
-                # A default CPU circuit saves the explicit state that the GPU stores implicitly.
-                del state_dict[key]
-            else:
-                if (first == 0 and not tail_nonzero) or not torch.isfinite(vector).all():
-                    raise RuntimeError(f'{key} must be finite and nonzero')
-                self.set_init_state(vector)
-                state_dict[key] = vector.reshape_as(self.init_state.state)
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
-
-    def __del__(self) -> None:
-        with suppress(Exception):
-            self.close()
-
 
 class _GPUAdjointExpectation(torch.autograd.Function):
-    """Bridge native adjoint gradients to PyTorch autograd."""
+    """Attach the native adjoint of an existing forward state to its PyTorch inputs."""
 
     @staticmethod
-    def forward(ctx: Any, parameters: torch.Tensor, circuit: QubitCircuitGPU) -> torch.Tensor:
-        ctx.circuit = circuit
-        ctx.executor = circuit._executor
-        ctx.plan_version = ctx.executor.plan_version()
-        ctx.save_for_backward(parameters)
-        result = ctx.executor.forward_expectation(parameters.detach())
-        ctx.generation = ctx.executor.generation()
-        return result
+    def forward(ctx: Any, runner: QubitCircuitGPU, *inputs: torch.Tensor) -> torch.Tensor:
+        ctx.runner = runner
+        ctx.generation = runner._executor.generation()
+        ctx.batched = runner.state.ndim == 3
+        if ctx.batched:
+            if runner.state._version != runner._batch_version:
+                raise RuntimeError('prepared batch state was modified in place; execute forward again')
+            ctx.save_for_backward(runner.state, *inputs)
+        else:
+            ctx.save_for_backward(*inputs)
+        return runner._read_expectations()
 
     @staticmethod
     @torch.autograd.function.once_differentiable
-    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
-        circuit = ctx.circuit
-        if (
-            circuit._executor is not ctx.executor
-            or circuit._plan_dirty
-            or circuit._plan_inputs_changed()
-            or ctx.executor.plan_version() != ctx.plan_version
-        ):
-            raise RuntimeError('single-GPU circuit changed or closed before backward')
-        (parameters,) = ctx.saved_tensors
-        weights = grad_output.to(device=parameters.device, dtype=torch.float32).reshape(-1).contiguous()
-        gradient = ctx.executor.adjoint_vjp_prepared(parameters.detach(), weights, ctx.generation)
-        return (gradient, None)
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple:
+        runner = ctx.runner
+        executor = runner._executor
+        if executor.generation() != ctx.generation:
+            raise RuntimeError('prepared adjoint state is stale; execute forward again')
+        tensors = ctx.saved_tensors
+        runner._forget_forward()
+        weights = grad_output.to(device=runner.gpu_device, dtype=torch.float32).contiguous()
+        if ctx.batched:
+            states, angles, *matrices = tensors
+            gradients = []
+            for i, state in enumerate(states):
+                if matrices:
+                    executor.set_runtime_matrices([m[i].detach() for m in matrices])
+                executor.restore_forward(state.reshape(-1), angles[i].detach())
+                gradients.append(_GPUAdjointExpectation._vjp(executor, angles[i], weights[i], bool(matrices)))
+            return (None, *(torch.stack(column) for column in zip(*gradients, strict=True)))
 
+        angles, *matrices = tensors
+        return (None, *_GPUAdjointExpectation._vjp(executor, angles, weights, bool(matrices)))
 
-class _ZeroState(nn.Module):
-    """Store zero-state metadata until GPU allocation."""
-
-    _compiled_zero_state = True
-
-    def __init__(self, nqubit: int) -> None:
-        super().__init__()
-        self.nqubit = nqubit
-        self.den_mat = False
-
-
-class MultiRZ(Gate):
-    """Describe exp(-i theta Z...Z / 2) by its angle and wires."""
-
-    def __init__(
-        self, *, inputs: Any, nqubit: int, wires: list[int], controls: int | list[int] | None, requires_grad: bool
-    ) -> None:
-        super().__init__(name='MultiRZ', nqubit=nqubit, wires=wires, controls=controls)
-        self.npara = 1
-        self.inv_mode = False
-        self.requires_grad = requires_grad
-        self.init_para(inputs)
-
-    def init_para(self, inputs: Any = None) -> None:
-        """Initialize the rotation angle."""
-        if inputs is None:
-            inputs = torch.rand((), dtype=torch.float32) * (4 * torch.pi)
-        elif not isinstance(inputs, torch.Tensor):
-            inputs = torch.tensor(inputs, dtype=torch.float32)
-        if inputs.numel() != 1:
-            raise ValueError('MultiRZ inputs must be one scalar')
-        if self.requires_grad:
-            self.theta = nn.Parameter(inputs.reshape(()))
-        else:
-            self.register_buffer('theta', inputs)
-
-    def _load_from_state_dict(self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any) -> None:
-        # Older checkpoints stored all MultiRZ angles as zero-dimensional tensors.
-        key = f'{prefix}theta'
-        angle = state_dict.get(key)
-        if isinstance(angle, torch.Tensor) and angle.numel() == 1 and angle.shape != self.theta.shape:
-            state_dict[key] = angle.reshape_as(self.theta)
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
-
-    def inverse(self) -> MultiRZ:
-        from copy import copy
-
-        gate = copy(self)
-        gate.inv_mode = not self.inv_mode
-        return gate
+    @staticmethod
+    def _vjp(executor: Any, angles: torch.Tensor, weights: torch.Tensor, has_matrices: bool) -> tuple:
+        if has_matrices:
+            scalars, matrices = executor.adjoint_vjp_with_matrices(angles.detach(), weights, executor.generation())
+            return scalars, *matrices
+        return (executor.adjoint_vjp_prepared(angles.detach(), weights, executor.generation()),)
