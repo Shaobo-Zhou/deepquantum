@@ -1,7 +1,7 @@
 # Single-GPU simulation
 
-`QubitCircuitGPU` runs quantum circuits on one NVIDIA GPU with cuQuantum or one Iluvatar GPU with ixquantum.
-It uses the same gate construction methods as `QubitCircuit` and supports statevector simulation, measurement sampling, and adjoint gradients.
+Build a `QubitCircuit`, then call `dq.compile_gpu()` to create a runner for one NVIDIA GPU with cuQuantum or one Iluvatar GPU with ixquantum.
+The runner supports statevector simulation, measurement sampling, and adjoint gradients for Pauli expectation values.
 
 ## Installation
 
@@ -50,82 +50,75 @@ The extension compiles on first use and is cached for subsequent runs.
 
 ## Build and run a circuit
 
-Choose the GPU with `device` when constructing the circuit.
-By default, the backend is selected from the installed PyTorch build.
-You can also set `backend='cuquantum'` or `backend='ixquantum'` explicitly.
-
-Run the following Python example in the environment you just configured. It verifies the three-qubit GHZ statevector.
+Choose the backend and device when compiling the circuit. The examples use `backend='cuquantum'` for NVIDIA. Set `backend='ixquantum'` for Iluvatar.
+This example checks that the three-qubit GHZ state has amplitude $1/\sqrt{2}$ on each of `000` and `111` and zero on every other bit string.
 
 ```python
 import deepquantum as dq
 import torch
 
-circuit = dq.QubitCircuitGPU(3, device='cuda:0')
+circuit = dq.QubitCircuit(3)
 circuit.h(0)
 circuit.cnot(0, 1)
 circuit.cnot(1, 2)
 
-state = circuit()
+runner = dq.compile_gpu(circuit, backend='cuquantum', device='cuda:0')
+state = runner()
 expected = torch.zeros((8, 1), device=state.device, dtype=torch.complex64)
 expected[[0, 7], 0] = 2**(-0.5)
 torch.testing.assert_close(state, expected)
-circuit.close()
+runner.close()
 ```
 
 The state is a `complex64` tensor, with qubit 0 as the most significant bit, matching `QubitCircuit`.
-Treat the returned state as read-only. The circuit reuses its storage, so use `state.clone()` to keep or modify a copy.
-`close()` releases the circuit's GPU resources.
-To use a different GPU, construct a new circuit on that device.
+Treat the returned state as read-only. The runner reuses its storage, so use `state.clone()` to keep or modify a copy.
+`runner.close()` releases the runner's GPU resources. Call `dq.compile_gpu(circuit, ...)` to create another runner when needed.
 
 ## Train a circuit
 
-Gates added without fixed inputs have trainable parameters.
-For Pauli observables, when gradients are enabled and parameters require gradients, `expectation()` computes the forward result and uses adjoint differentiation during `backward()`.
+Use `encode=True` for angles supplied by the input data. A rotation added without an angle or `encode=True` has a trainable parameter owned by the circuit.
 
 ```python
 import torch
 import deepquantum as dq
 
-circuit = dq.QubitCircuitGPU(2, device='cuda:0')
+circuit = dq.QubitCircuit(1)
+circuit.ry(0, encode=True)
 circuit.ry(0)
-circuit.cnot(0, 1)
-circuit.observable(1, 'z')
+circuit.observable(0, 'z')
 
+runner = dq.compile_gpu(circuit, backend='cuquantum', device='cuda:0')
 optimizer = torch.optim.Adam(circuit.parameters(), lr=0.05)
-for _ in range(10):
+samples = torch.tensor([[0.2], [0.7], [-0.3]])
+for x in samples:
     optimizer.zero_grad()
-    loss = circuit.expectation().sum()
+    runner(data=x)
+    loss = runner.expectation().sum()
     loss.backward()
     optimizer.step()
 
-# Read the trained circuit without computing gradients.
-with torch.no_grad():
-    circuit()
-    value = circuit.expectation()
-
-circuit.close()
+runner.close()
 ```
 
-Complete `backward()` before running or modifying the same circuit again.
-For inference, call `circuit()` before `expectation()`, as shown above.
+Each forward reads the current input and circuit weights. `runner.expectation()` reads the resulting state. Its backward pass computes first-order gradients for the trainable weights and for input data with `requires_grad=True`. Combine the Pauli components into one loss and finish its backward pass before the next forward.
 
-## Supported operations
+Use `runner(data=samples[0])` to run one sample, or `runner(data=samples)` to run a batch with one sample per row.
+The runner evaluates each sample in turn and returns its final state.
+For a batch, `runner.expectation()` returns one row of Pauli expectation values per sample.
 
-Supported gates include fixed unitary matrices, controlled gates, Pauli rotations, and phase gates.
-Gradients are available for supported scalar rotations and phase gates with Pauli observables, to first order only.
-The returned statevector is not differentiable.
+If you omit `data`, the runner uses the most recent sample, which is the last row if you passed a batch.
+Before you pass any data, it uses the encoder values captured at compilation.
+Set `reupload=True` on the source circuit to cycle through each sample's features when the circuit needs more encoded angles than the sample provides.
 
-`measure()` returns sampled bit-string counts without changing the final state.
-Use `observable()` for Pauli observables or `observable_matrix(matrix, wires)` for a general fixed Hermitian observable.
-Matrix observables currently support expectation values without gradients and must be used separately from Pauli observables.
+## Best practices
 
-Runtime data encoding, batches, density matrices, noise, mid-circuit measurements, and conditional operations are currently not supported.
-Individual inverse gates are supported; whole-circuit `inverse()` and circuit addition with `+` are not.
+Build and edit the circuit with `QubitCircuit`, then compile it once with `dq.compile_gpu()`.
+In variational training, reuse the runner across optimization steps. Each step can supply new input data to gates marked `encode=True` and update trainable parameters such as rotation angles or phases.
+Recompile after changing the gates, their wiring, the initial state, or the observables.
+Also recompile after replacing a bound parameter tensor or changing which parameters are trainable.
 
-Updating trainable parameter values does not require recompilation.
-Changing a gate's wires or controls with `set_wires()` or `set_controls()` rebuilds the plan on the next execution.
-After directly changing a fixed gate parameter or matrix, call `circuit.invalidate()` before the next execution.
-Construct a new circuit to change the qubit count.
+Use the original circuit for composition, `inverse()`, `get_unitary()`, `pattern()`, and checkpoints.
 
-A GPU circuit can load a `QubitCircuit` checkpoint after you construct the same supported circuit structure.
-A saved default zero state keeps implicit zero initialization when loaded into a default-initialized GPU circuit.
+The runner supports pure-state unitary circuits with a fixed initial state, including controlled gates, encoded rotations and layers, and exact Pauli expectations. After a forward, `runner.measure(shots=100)` samples bit strings from the final state. Pass `with_prob=True` to include their probabilities.
+
+Density matrices, MPS, noise, mid-circuit measurement, conditional operations, and gradients through the returned statevector are outside the runner's scope.

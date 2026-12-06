@@ -2,6 +2,7 @@
 
 import os
 import sys
+from functools import cache
 from pathlib import Path
 from types import ModuleType
 
@@ -77,7 +78,11 @@ def load_gpu_executor(backend: str = 'auto') -> ModuleType:
     CoreX-specific device compiler flags are applied only for ixquantum.
     """
     backend = resolve_backend(backend)
-    include, library = resolve_sdk(backend)
+    return _load_gpu_executor(backend, *resolve_sdk(backend))
+
+
+@cache
+def _load_gpu_executor(backend: str, include: Path, library: Path) -> ModuleType:
     try:
         from torch.utils.cpp_extension import load
     except ImportError as exc:

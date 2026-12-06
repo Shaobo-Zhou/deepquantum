@@ -85,7 +85,7 @@ struct NativeResources {
 };
 
 // Values match the plan constants in compiler.py.
-enum class OpCode { Matrix = 0, PauliRotation = 1, Phase = 2, Permutation = 3 };
+enum class OpCode { Matrix = 0, PauliRotation = 1, Phase = 2, Permutation = 3, RuntimeMatrix = 4 };
 enum class GradientKind { None = 0, PauliGenerator = 1, Phase = 2 };
 
 struct Op {
@@ -142,8 +142,7 @@ class GPUCircuitExecutor {
                const std::vector<std::vector<int>>& paulis, const std::vector<int>& parameter_indices,
                const std::vector<double>& parameter_scales, const std::vector<int>& gradient_kinds,
                const std::vector<double>& generator_coeffs, const std::vector<std::vector<int>>& obs_p,
-               const std::vector<std::vector<int>>& obs_b, const py::object& observable_matrix,
-               const std::vector<int>& observable_matrix_bits, const py::object& initial_state) {
+               const std::vector<std::vector<int>>& obs_b, const py::object& initial_state) {
     if (closed_) throw std::runtime_error("executor is closed");
     const c10::cuda::CUDAGuard guard(device_);
     // The old plan can hold tensors allocated on a stream other than their last reader.
@@ -162,6 +161,8 @@ class GPUCircuitExecutor {
         parameter_scales.size() != n || gradient_kinds.size() != n || generator_coeffs.size() != n)
       throw std::invalid_argument("inconsistent plan lengths");
     ops_.clear();
+    runtime_op_indices_.clear();
+    runtime_matrices_ready_ = false;
     workspace_bytes_ = 0;
     parameter_count_ = 0;
 
@@ -193,7 +194,7 @@ class GPUCircuitExecutor {
       }
       if (op.targets.empty()) throw std::invalid_argument("operation has no targets");
       size_t size = 0;
-      if (op.opcode == OpCode::Matrix) {
+      if (op.opcode == OpCode::Matrix || op.opcode == OpCode::RuntimeMatrix) {
         if (matrices[i].is_none()) throw std::invalid_argument("MATRIX op has no matrix");
         op.matrix = py::cast<torch::Tensor>(matrices[i]);
         if (!op.matrix.is_cuda() || op.matrix.scalar_type() != torch::kComplexFloat || !op.matrix.is_contiguous())
@@ -203,7 +204,14 @@ class GPUCircuitExecutor {
           throw std::invalid_argument("matrix shape does not match target count");
         // Current ixquantum does not reliably round-trip non-symmetric ROW matrices
         // with adjoint=1. Cache U^dagger explicitly and always dispatch adjoint=0.
-        op.inverse_matrix = op.matrix.conj().transpose(0, 1).contiguous();
+        if (op.opcode == OpCode::RuntimeMatrix) {
+          const c10::InferenceMode inference_mode(false);
+          runtime_op_indices_.push_back(ops_.size());
+          op.matrix = torch::empty_like(op.matrix);
+          op.inverse_matrix = torch::empty_like(op.matrix);
+        } else {
+          op.inverse_matrix = op.matrix.conj().transpose(0, 1).contiguous();
+        }
 
         check_custatevec(
             custatevecApplyMatrixGetWorkspaceSize(resources_.handle, CUDA_C_32F, nqubit_, op.matrix.data_ptr(),
@@ -267,30 +275,50 @@ class GPUCircuitExecutor {
     obs_p_ = obs_p;
     obs_b_ = obs_b;
     if (obs_p_.size() != obs_b_.size()) throw std::invalid_argument("inconsistent Pauli observable plan");
-    observable_matrix_ = torch::Tensor();
-    observable_matrix_bits_.clear();
-    if (!observable_matrix.is_none()) {
-      if (!obs_p_.empty()) throw std::invalid_argument("cannot mix Pauli and matrix observables");
-      observable_matrix_ = py::cast<torch::Tensor>(observable_matrix);
-      if (!observable_matrix_.is_cuda() || observable_matrix_.scalar_type() != torch::kComplexFloat ||
-          !observable_matrix_.is_contiguous())
-        throw std::invalid_argument("observable matrix must be contiguous CUDA complex64");
-      if (observable_matrix_bits.empty()) throw std::invalid_argument("matrix observable has no target bits");
-      const int64_t dim = int64_t{1} << observable_matrix_bits.size();
-      if (observable_matrix_.dim() != 2 || observable_matrix_.size(0) != dim || observable_matrix_.size(1) != dim)
-        throw std::invalid_argument("matrix observable has invalid shape");
-      for (int bit : observable_matrix_bits) observable_matrix_bits_.push_back(bit);
-      size_t size = 0;
-      check_custatevec(custatevecComputeExpectationGetWorkspaceSize(
-                           resources_.handle, CUDA_C_32F, nqubit_, observable_matrix_.data_ptr(), CUDA_C_32F,
-                           CUSTATEVEC_MATRIX_LAYOUT_ROW, observable_matrix_bits_.size(), CUSTATEVEC_COMPUTE_32F, &size),
-                       "ComputeExpectation workspace query");
-      workspace_bytes_ = std::max(workspace_bytes_, size);
-    }
     workspace_ = torch::Tensor();
 
     state_ready_ = false;
     compiled_ = true;
+  }
+
+  void set_runtime_matrices(const std::vector<torch::Tensor>& matrices) {
+    ready();
+    if (matrices.size() != runtime_op_indices_.size())
+      throw std::invalid_argument("expected one runtime matrix per compiled dynamic gate");
+    if (matrices.empty()) return;
+    const c10::cuda::CUDAGuard guard(device_);
+    const torch::NoGradGuard no_grad;
+    bind_current_stream();
+    for (size_t i = 0; i < matrices.size(); ++i) {
+      const auto& m = matrices[i];
+      if (!m.is_cuda() || m.get_device() != device_ || m.scalar_type() != torch::kComplexFloat || !m.is_contiguous() ||
+          m.sizes() != ops_[runtime_op_indices_[i]].matrix.sizes())
+        throw std::invalid_argument(
+            "runtime matrix must be contiguous complex64 on the executor device with gate shape");
+    }
+    ++generation_;
+    state_ready_ = false;
+    runtime_matrices_ready_ = false;
+    for (size_t i = 0; i < matrices.size(); ++i) {
+      auto& op = ops_[runtime_op_indices_[i]];
+      op.matrix.copy_(matrices[i]);
+      op.inverse_matrix.copy_(op.matrix.conj().transpose(0, 1));
+    }
+    runtime_matrices_ready_ = true;
+  }
+
+  void restore_forward(const torch::Tensor& state, const torch::Tensor& parameters) {
+    const c10::cuda::CUDAGuard guard(device_);
+    ready();
+    require_runtime_matrices();
+    validate_external_state(state);
+    bind_current_stream();
+    ++generation_;
+    state_ready_ = false;
+    last_parameter_values_ = parameter_values(parameters);
+    ensure_state();
+    state_.copy_(state);
+    mark_forward_prepared();
   }
 
   torch::Tensor execute(const torch::Tensor& parameters) {
@@ -298,11 +326,14 @@ class GPUCircuitExecutor {
     run_forward(parameters);
     return state_;
   }
+  void wait_for_state() {
+    const c10::cuda::CUDAGuard guard(device_);
+    bind_current_stream();
+  }
   torch::Tensor forward_expectation(const torch::Tensor& parameters) {
     WorkspaceLease lease(*this);
     run_forward(parameters);
-    if (obs_p_.empty() || observable_matrix_.defined())
-      throw std::runtime_error("adjoint requires one or more Pauli observables");
+    if (obs_p_.empty()) throw std::runtime_error("adjoint requires one or more Pauli observables");
     return expectation();
   }
 
@@ -311,23 +342,6 @@ class GPUCircuitExecutor {
     ready();
     if (!state_ready_) throw std::runtime_error("expectation requires a completed forward pass");
     bind_current_stream();
-    if (observable_matrix_.defined()) {
-      cuDoubleComplex output = make_cuDoubleComplex(0.0, 0.0);
-      double residual = 0.0;
-      torch_to_custatevec();
-      check_custatevec(custatevecComputeExpectation(
-                           resources_.handle, state_.data_ptr(), CUDA_C_32F, nqubit_, &output, CUDA_C_64F, &residual,
-                           observable_matrix_.data_ptr(), CUDA_C_32F, CUSTATEVEC_MATRIX_LAYOUT_ROW,
-                           observable_matrix_bits_.data(), observable_matrix_bits_.size(), CUSTATEVEC_COMPUTE_32F,
-                           workspace_bytes_ ? workspace_.data_ptr() : nullptr, workspace_bytes_),
-                       "custatevecComputeExpectation");
-      custatevec_to_torch();
-      check_cuda(cudaDeviceSynchronize(), "synchronize matrix expectation");
-      if (std::abs(output.y) > 1e-5)
-        throw std::runtime_error("Hermitian expectation has non-negligible imaginary part");
-      return torch::full({1}, static_cast<float>(output.x),
-                         torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA, device_));
-    }
     if (obs_p_.empty()) throw std::runtime_error("there is no compiled observable");
     return compute_pauli_expectations(state_, obs_p_, obs_b_);
   }
@@ -394,6 +408,16 @@ class GPUCircuitExecutor {
     return reverse_prepared(grad_output, expected_generation);
   }
 
+  py::tuple adjoint_vjp_with_matrices(const torch::Tensor& parameters, const torch::Tensor& grad_output,
+                                      int64_t expected_generation) {
+    WorkspaceLease lease(*this);
+    validate_parameters(parameters);
+    validate_weights(grad_output);
+    std::vector<torch::Tensor> matrix_gradients;
+    auto gradients = reverse_prepared(grad_output, expected_generation, &matrix_gradients);
+    return py::make_tuple(gradients, matrix_gradients);
+  }
+
   py::tuple value_and_grad(const torch::Tensor& parameters, const torch::Tensor& weights, double constant) {
     WorkspaceLease lease(*this);
     validate_weights(weights);
@@ -437,8 +461,6 @@ class GPUCircuitExecutor {
     initial_state_ = torch::Tensor();
     adjoint_state_ = torch::Tensor();
     sampler_workspace_ = torch::Tensor();
-    observable_matrix_ = torch::Tensor();
-    observable_matrix_bits_.clear();
     ops_.clear();
     state_ready_ = false;
     closed_ = true;
@@ -452,6 +474,7 @@ class GPUCircuitExecutor {
     if (!compiled_) throw std::runtime_error("executor has not been compiled");
   }
   void bind_current_stream() {
+    if (closed_) throw std::runtime_error("executor is closed");
     const auto stream = c10::cuda::getCurrentCUDAStream(device_).stream();
     if (stream_bound_ && stream != current_stream_) {
       check_cuda(cudaEventRecord(resources_.stream_handoff, current_stream_), "record previous executor stream");
@@ -550,12 +573,15 @@ class GPUCircuitExecutor {
     const float* ptr = host.data_ptr<float>();
     return std::vector<float>(ptr, ptr + host.numel());
   }
-  void prepare_initial() {
+  void ensure_state() {
     if (!state_.defined()) {
       const c10::InferenceMode inference_mode(false);
       state_ = torch::empty({int64_t{1} << nqubit_},
                             torch::TensorOptions().dtype(torch::kComplexFloat).device(torch::kCUDA, device_));
     }
+  }
+  void prepare_initial() {
+    ensure_state();
     if (initial_state_.defined()) {
       state_.copy_(initial_state_);
       return;
@@ -565,13 +591,14 @@ class GPUCircuitExecutor {
   }
   void run_forward(const torch::Tensor& parameters) {
     ready();
+    require_runtime_matrices();
     bind_current_stream();
     ++generation_;
     state_ready_ = false;
     last_parameter_values_ = parameter_values(parameters);
     prepare_initial();
     for (const auto& op : ops_) {
-      if (op.opcode == OpCode::Matrix || op.opcode == OpCode::Permutation)
+      if (op.opcode == OpCode::Matrix || op.opcode == OpCode::RuntimeMatrix || op.opcode == OpCode::Permutation)
         apply_matrix(state_, op, false);
       else if (op.opcode == OpCode::PauliRotation)
         apply_rotation(state_, op,
@@ -582,6 +609,13 @@ class GPUCircuitExecutor {
             state_, op,
             op.parameter_index >= 0 ? op.parameter_scale * last_parameter_values_[op.parameter_index] : op.angle);
     }
+    mark_forward_prepared();
+  }
+  void require_runtime_matrices() const {
+    if (!runtime_op_indices_.empty() && !runtime_matrices_ready_)
+      throw std::runtime_error("set runtime matrices before executing a dynamic gate");
+  }
+  void mark_forward_prepared() {
     state_ready_ = true;
     prepared_generation_ = generation_;
     prepared_state_version_ = state_._version();
@@ -655,7 +689,7 @@ class GPUCircuitExecutor {
     custatevec_to_torch();
   }
   void apply_inverse(torch::Tensor& state, const Op& op, double theta) {
-    if (op.opcode == OpCode::Matrix || op.opcode == OpCode::Permutation)
+    if (op.opcode == OpCode::Matrix || op.opcode == OpCode::RuntimeMatrix || op.opcode == OpCode::Permutation)
       apply_matrix(state, op, true);
     else if (op.opcode == OpCode::PauliRotation)
       apply_rotation(state, op, op.parameter_index >= 0 ? 0.5 * op.parameter_scale * theta : -op.angle);
@@ -690,12 +724,29 @@ class GPUCircuitExecutor {
     if (state_._version() != prepared_state_version_)
       throw std::runtime_error("prepared adjoint state was modified in place; execute forward again");
   }
-  torch::Tensor reverse_prepared(const torch::Tensor& weights, int64_t expected_generation) {
+  torch::Tensor reverse_prepared(const torch::Tensor& weights, int64_t expected_generation,
+                                 std::vector<torch::Tensor>* matrix_gradients = nullptr) {
     require_prepared_state(expected_generation);
     build_weighted_adjoint_state(weights);
-    return reverse_from_current_adjoint(expected_generation);
+    return reverse_from_current_adjoint(expected_generation, matrix_gradients);
   }
-  torch::Tensor reverse_from_current_adjoint(int64_t expected_generation) {
+  torch::Tensor matrix_gradient(const Op& op) const {
+    // cuStateVec lists target bits from least to most significant. Form (target, environment)
+    // matrices in row-major gate order, selecting only active control amplitudes.
+    std::vector<int64_t> axes;
+    for (auto bit = op.targets.rbegin(); bit != op.targets.rend(); ++bit) axes.push_back(nqubit_ - 1 - *bit);
+    for (int axis = 0; axis < nqubit_; ++axis)
+      if (std::find(op.targets.begin(), op.targets.end(), nqubit_ - 1 - axis) == op.targets.end()) axes.push_back(axis);
+    const std::vector<int64_t> shape(nqubit_, 2);
+    auto local = [&](const torch::Tensor& state) {
+      auto view = state.view(shape);
+      for (int bit : op.controls) view = view.narrow(nqubit_ - 1 - bit, 1, 1);
+      return view.permute(axes).reshape({op.matrix.size(0), -1});
+    };
+    return local(adjoint_state_).mm(local(state_).conj().transpose(0, 1)).mul_(2);
+  }
+  torch::Tensor reverse_from_current_adjoint(int64_t expected_generation,
+                                             std::vector<torch::Tensor>* matrix_gradients = nullptr) {
     require_prepared_state(expected_generation);
     bind_current_stream();
     auto gradients =
@@ -734,8 +785,10 @@ class GPUCircuitExecutor {
         gradients.index({op.parameter_index}).add_(partial.sum() * (-2.0 * op.generator_coeff));
       }
       apply_inverse(state_, op, theta);
+      if (matrix_gradients && op.opcode == OpCode::RuntimeMatrix) matrix_gradients->push_back(matrix_gradient(op));
       apply_inverse(adjoint_state_, op, theta);
     }
+    if (matrix_gradients) std::reverse(matrix_gradients->begin(), matrix_gradients->end());
     return gradients;
   }
 
@@ -744,7 +797,7 @@ class GPUCircuitExecutor {
   cudaStream_t current_stream_{nullptr};
   bool stream_bound_{false};
   bool set_stream_known_unsupported_{false}, custatevec_uses_current_stream_{false};
-  torch::Tensor state_, initial_state_, adjoint_state_, workspace_, sampler_workspace_, observable_matrix_;
+  torch::Tensor state_, initial_state_, adjoint_state_, workspace_, sampler_workspace_;
   size_t workspace_bytes_{0}, sampler_workspace_bytes_{0};
   uint32_t sampler_max_shots_{0};
   int parameter_count_{0};
@@ -752,8 +805,9 @@ class GPUCircuitExecutor {
   int64_t prepared_state_version_{0};
   std::vector<float> last_parameter_values_;
   std::vector<Op> ops_;
+  std::vector<size_t> runtime_op_indices_;
+  bool runtime_matrices_ready_{false};
   std::vector<std::vector<int>> obs_p_, obs_b_;
-  std::vector<int32_t> observable_matrix_bits_;
   bool compiled_{false}, closed_{false}, state_ready_{false};
 };
 }  // namespace
@@ -762,12 +816,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   py::class_<GPUCircuitExecutor>(module, "GPUCircuitExecutor")
       .def(py::init<int, int>())
       .def("compile", &GPUCircuitExecutor::compile)
+      .def("set_runtime_matrices", &GPUCircuitExecutor::set_runtime_matrices)
+      .def("restore_forward", &GPUCircuitExecutor::restore_forward)
       .def("execute", &GPUCircuitExecutor::execute)
+      .def("wait_for_state", &GPUCircuitExecutor::wait_for_state)
       .def("forward_expectation", &GPUCircuitExecutor::forward_expectation)
       .def("expectation", &GPUCircuitExecutor::expectation)
       .def("expectation_from_state", &GPUCircuitExecutor::expectation_from_state)
       .def("adjoint_vjp", &GPUCircuitExecutor::adjoint_vjp)
       .def("adjoint_vjp_prepared", &GPUCircuitExecutor::adjoint_vjp_prepared)
+      .def("adjoint_vjp_with_matrices", &GPUCircuitExecutor::adjoint_vjp_with_matrices)
       .def("value_and_grad", &GPUCircuitExecutor::value_and_grad)
 
       .def("memory_report", &GPUCircuitExecutor::memory_report)
